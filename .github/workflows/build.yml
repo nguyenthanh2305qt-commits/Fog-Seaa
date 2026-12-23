@@ -81,6 +81,7 @@ jobs:
           package com.fogsea.game;
 
           import android.app.Activity;
+          import android.graphics.Bitmap;
           import android.os.Bundle;
           import android.view.View;
           import android.view.WindowManager;
@@ -100,7 +101,12 @@ jobs:
                   s.setDomStorageEnabled(true);
                   s.setAllowFileAccess(true);
                   s.setMediaPlaybackRequiresUserGesture(false);
-                  web.setWebChromeClient(new WebChromeClient());
+                  web.setBackgroundColor(0xFF000000);
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public Bitmap getDefaultVideoPoster() {
+                          return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+                      }
+                  });
                   setContentView(web);
                   web.loadUrl("file:///android_asset/index.html");
               }
@@ -133,4 +139,3 @@ jobs:
         with:
           name: BienSuong-APK
           path: app/build/outputs/apk/debug/app-debug.apk
-concurrency: 
