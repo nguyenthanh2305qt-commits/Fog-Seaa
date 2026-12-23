@@ -23,8 +23,11 @@ jobs:
       - name: Tao project Android
         env:
           GH_TOKEN: ${{ github.token }}
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
         run: |
           set -e
+          if [ -z "$KEYSTORE_B64" ]; then echo "::error::Chua co secret KEYSTORE_B64"; exit 1; fi
+          echo "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > key.jks
           mkdir -p app/src/main/assets app/src/main/java/com/fogsea/game
           # lay game tu muc Releases (file .html, .7z, hoac cac phan .7z.001 ...)
           gh release download -R "$GITHUB_REPOSITORY" -p '*' -D dl
@@ -54,8 +57,16 @@ jobs:
                   applicationId 'com.fogsea.game'
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
+                  versionCode ${{ github.run_number }}
                   versionName '8'
+              }
+              signingConfigs {
+                  debug {
+                      storeFile rootProject.file('key.jks')
+                      storePassword 'android'
+                      keyAlias 'fogsea'
+                      keyPassword 'android'
+                  }
               }
           }
           G
@@ -81,20 +92,44 @@ jobs:
           package com.fogsea.game;
 
           import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.ProgressDialog;
+          import android.content.SharedPreferences;
           import android.graphics.Bitmap;
           import android.os.Bundle;
           import android.view.View;
           import android.view.WindowManager;
           import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.*;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Collections;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
 
           public class MainActivity extends Activity {
+              /* Repo PUBLIC chua cac ban cap nhat */
+              static final String UPDATE_API = "https://api.github.com/repos/nguyenthanh2305qt-commits/fog-sea-update/releases/latest";
+              /* Phien ban game dong san trong APK */
+              static final int BUNDLED = 8;
+
               private WebView web;
+              private SharedPreferences prefs;
 
               @Override protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  prefs = getSharedPreferences("update", MODE_PRIVATE);
                   web = new WebView(this);
                   WebSettings s = web.getSettings();
                   s.setJavaScriptEnabled(true);
@@ -107,8 +142,126 @@ jobs:
                           return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
                       }
                   });
+                  web.setWebViewClient(new WebViewClient() {
+                      /* game tai ve van tro toi CDN: tra ve thu vien co san trong APK de choi offline */
+                      @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          String u = r.getUrl().toString();
+                          if (u.startsWith("https://cdnjs.cloudflare.com/") && u.endsWith("/three.min.js")) {
+                              try {
+                                  WebResourceResponse res = new WebResourceResponse("application/javascript", "utf-8", getAssets().open("three.min.js"));
+                                  res.setResponseHeaders(Collections.singletonMap("Access-Control-Allow-Origin", "*"));
+                                  return res;
+                              } catch (IOException e) { return null; }
+                          }
+                          return null;
+                      }
+                  });
                   setContentView(web);
-                  web.loadUrl("file:///android_asset/index.html");
+                  loadGame();
+                  new Thread(this::checkUpdate).start();
+              }
+
+              private File gameFile() { return new File(getFilesDir(), "game.html"); }
+
+              private int currentVersion() {
+                  int v = prefs.getInt("version", 0);
+                  return (gameFile().exists() && v > BUNDLED) ? v : BUNDLED;
+              }
+
+              private void loadGame() {
+                  web.loadUrl(currentVersion() > BUNDLED ? "file://" + gameFile().getAbsolutePath()
+                                                         : "file:///android_asset/index.html");
+              }
+
+              private HttpURLConnection open(String url) throws IOException {
+                  HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                  c.setConnectTimeout(15000);
+                  c.setReadTimeout(30000);
+                  c.setRequestProperty("User-Agent", "FogSea");
+                  if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
+                  return c;
+              }
+
+              private void checkUpdate() {
+                  try {
+                      StringBuilder sb = new StringBuilder();
+                      try (BufferedReader in = new BufferedReader(new InputStreamReader(open(UPDATE_API).getInputStream(), "UTF-8"))) {
+                          for (String l; (l = in.readLine()) != null; ) sb.append(l);
+                      }
+                      JSONObject rel = new JSONObject(sb.toString());
+                      int ver = Integer.parseInt(rel.getString("tag_name").replaceAll("[^0-9]", ""));
+                      if (ver <= currentVersion()) return;
+                      String note = rel.isNull("body") ? "" : rel.optString("body");
+                      JSONArray assets = rel.getJSONArray("assets");
+                      for (int i = 0; i < assets.length(); i++) {
+                          JSONObject a = assets.getJSONObject(i);
+                          if (!a.getString("name").toLowerCase().endsWith(".zip")) continue;
+                          String url = a.getString("browser_download_url");
+                          long size = a.getLong("size");
+                          runOnUiThread(() -> ask(ver, note, url, size));
+                          return;
+                      }
+                  } catch (Exception ignored) { /* mat mang hoac chua co ban nao: choi tiep */ }
+              }
+
+              private void ask(int ver, String note, String url, long size) {
+                  if (isFinishing()) return;
+                  new AlertDialog.Builder(this)
+                          .setTitle("Có bản cập nhật v" + ver)
+                          .setMessage(note + "\n\nDung lượng: " + (size / 1000000) + " MB")
+                          .setPositiveButton("Cập nhật", (d, w) -> download(ver, url, size))
+                          .setNegativeButton("Để sau", null)
+                          .show();
+              }
+
+              private void download(int ver, String url, long size) {
+                  ProgressDialog p = new ProgressDialog(this);
+                  p.setTitle("Đang tải bản cập nhật");
+                  p.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+                  p.setMax(100);
+                  p.setCancelable(false);
+                  p.show();
+                  new Thread(() -> {
+                      File zip = new File(getCacheDir(), "update.zip");
+                      File tmp = new File(getFilesDir(), "game.tmp");
+                      boolean ok = false;
+                      try {
+                          long got = 0;
+                          byte[] buf = new byte[65536];
+                          try (InputStream in = open(url).getInputStream(); OutputStream out = new FileOutputStream(zip)) {
+                              for (int n; (n = in.read(buf)) > 0; ) {
+                                  out.write(buf, 0, n);
+                                  got += n;
+                                  int pc = (int) (got * 100 / Math.max(1, size));
+                                  runOnUiThread(() -> p.setProgress(pc));
+                              }
+                          }
+                          if (got != size) throw new IOException("thieu du lieu");
+                          try (ZipInputStream z = new ZipInputStream(new FileInputStream(zip))) {
+                              for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
+                                  if (!e.getName().toLowerCase().endsWith(".html")) continue;
+                                  try (OutputStream out = new FileOutputStream(tmp)) {
+                                      for (int n; (n = z.read(buf)) > 0; ) out.write(buf, 0, n);
+                                  }
+                                  ok = tmp.renameTo(gameFile());
+                                  break;
+                              }
+                          }
+                          if (ok) prefs.edit().putInt("version", ver).commit();
+                      } catch (Exception e) {
+                          ok = false;
+                      } finally {
+                          zip.delete();
+                          tmp.delete();
+                      }
+                      final boolean done = ok;
+                      runOnUiThread(() -> {
+                          if (isFinishing()) return;
+                          p.dismiss();
+                          Toast.makeText(this, done ? "Đã cập nhật xong!" : "Cập nhật lỗi, bạn thử lại sau nhé", Toast.LENGTH_LONG).show();
+                          if (done) loadGame();
+                      });
+                  }).start();
               }
 
               @Override public void onWindowFocusChanged(boolean f) {
