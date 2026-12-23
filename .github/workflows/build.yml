@@ -128,6 +128,7 @@ jobs:
           set -e
           img=$(find dl -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.webp' \) | head -n 1)
           if [ -z "$img" ]; then echo "Khong co anh, dung icon mac dinh"; exit 0; fi
+          command -v convert >/dev/null || { sudo apt-get update -q; sudo apt-get install -y -q imagemagick; }
           mkdir -p app/src/main/res/drawable-nodpi
           convert "$img" -auto-orient -resize 512x512^ -gravity center -extent 512x512 app/src/main/res/drawable-nodpi/icon.png
           sed -i 's#<application #<application android:icon="@drawable/icon" #' app/src/main/AndroidManifest.xml
